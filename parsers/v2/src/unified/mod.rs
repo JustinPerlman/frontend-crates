@@ -70,6 +70,8 @@ pub mod solar_open2;
 #[cfg(test)]
 mod streaming_checkpoints;
 pub mod thinking;
+mod token_input;
+pub use token_input::{OrdinaryDecoder, TokenDecoder, TokenFinishOutput};
 
 use crate::tool_calling::json_prefix::JsonPrefixState;
 

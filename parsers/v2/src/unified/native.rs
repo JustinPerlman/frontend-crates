@@ -10,6 +10,7 @@ use super::guided_channel::GuidedReasoning;
 use super::guided_payload::{GuidedGrammar, GuidedPrefixFactory, GuidedPrefixPolicy, GuidedState};
 use super::output::UnifiedParserOutput;
 use super::parser::{UnifiedParser, UnifiedParserContinuation};
+use super::token_input::{TokenDecoder, TokenFinishOutput};
 use crate::tool_calling::scan::{InvokeBoundaryFactory, InvokeEmitter, WrappedBlockScanner};
 use crate::tool_calling::traits::Result;
 
@@ -82,8 +83,7 @@ impl<E: InvokeEmitter + Send> NativeUnified for ScannerUnified<E> {
     }
 
     fn set_tool_policy(&mut self, policy: ToolCallPolicy) -> bool {
-        self.scanner.set_tool_policy(policy);
-        self.scanner.has_envelope()
+        self.scanner.set_tool_policy(policy)
     }
 
     fn apply_native_init(&mut self, init: &UnifiedParserInit) -> Result<()> {
@@ -276,6 +276,7 @@ pub(crate) trait NativeUnified {
 /// refusal mutates nothing — is stated once instead of per family.
 pub(crate) struct GuidedRouted<N: NativeUnified> {
     pub(super) native: N,
+    decoder: Option<Box<TokenDecoder>>,
     /// Some backends return native calls after reasoning despite a JSON grammar.
     /// The family supplies the wrapper stripped by the guided reader so the
     /// existing native scanner can resume, including parallel invocations.
@@ -307,6 +308,7 @@ impl<N: NativeUnified> GuidedRouted<N> {
     pub(crate) fn new(native: N) -> Self {
         Self {
             native,
+            decoder: None,
             native_tool_fallback: None,
             native_fallback_active: false,
             native_named_call: None,
@@ -323,6 +325,11 @@ impl<N: NativeUnified> GuidedRouted<N> {
             started: false,
             finished: false,
         }
+    }
+
+    pub(super) fn with_decoder(mut self, decoder: TokenDecoder) -> Self {
+        self.decoder = Some(Box::new(decoder));
+        self
     }
 
     pub(crate) fn with_native_tool_fallback(mut self, wrapper: &'static str) -> Self {
@@ -556,6 +563,63 @@ impl<N: NativeUnified> GuidedRouted<N> {
         fork.started = self.started;
         Ok(Some(fork))
     }
+
+    fn push_decoded(&mut self, decoded: String, output: &mut UnifiedParserOutput) -> Result<()> {
+        if self.guided.is_some() {
+            self.guided_token_input = true;
+            let input = self.prefix_guided_input(&decoded, true).unwrap_or(decoded);
+            self.guided
+                .as_mut()
+                .expect("guided mode")
+                .push_into(&input, output)
+        } else {
+            self.native.push_native(&decoded, output)
+        }
+    }
+
+    fn restore_tokens(&self, output: &mut UnifiedParserOutput) {
+        if let Some(decoder) = &self.decoder {
+            decoder.restore_events(output);
+        } else if self.guided_token_input {
+            self.native.restore_guided_token_literals(output);
+        }
+    }
+
+    fn push_projected(&mut self, decoded: String, output: &mut UnifiedParserOutput) -> Result<()> {
+        self.started = true;
+        let mut mine = UnifiedParserOutput::default();
+        let result = self.push_decoded(decoded, &mut mine);
+        self.restore_tokens(&mut mine);
+        output.append(&mut mine);
+        result
+    }
+
+    fn finish_into(&mut self, out: &mut UnifiedParserOutput) -> Result<()> {
+        if let Some(decoder) = &mut self.decoder {
+            let text = decoder.finish()?;
+            if !text.is_empty() {
+                self.push_decoded(text, out)?;
+            }
+        }
+        if !self.native_fallback_active {
+            let Some(guided) = &mut self.guided else {
+                return self.native.finish_native(out);
+            };
+            let result = guided.finish();
+            self.native.finish_guided_input()?;
+            for event in result? {
+                out.push_event(event);
+            }
+            self.handoff_native(out)?;
+        }
+        if self.native_fallback_active {
+            let mut native_output = UnifiedParserOutput::default();
+            let result = self.native.finish_native(&mut native_output);
+            self.append_native_fallback(native_output, out);
+            return result;
+        }
+        Ok(())
+    }
 }
 
 impl<N: NativeUnified + Send + 'static> UnifiedParser for GuidedRouted<N> {
@@ -581,6 +645,12 @@ impl<N: NativeUnified + Send + 'static> UnifiedParser for GuidedRouted<N> {
     }
 
     fn input_capabilities(&self) -> UnifiedParserInputCapabilities {
+        if self.decoder.is_some() {
+            return UnifiedParserInputCapabilities {
+                text: false,
+                token_ids: true,
+            };
+        }
         self.native.input_capabilities()
     }
 
@@ -596,6 +666,12 @@ impl<N: NativeUnified + Send + 'static> UnifiedParser for GuidedRouted<N> {
         if self.started || self.finished {
             anyhow::bail!("cannot set the tool-call policy after parsing has started");
         }
+        if self.decoder.is_some() {
+            anyhow::ensure!(
+                policy.argument_framing == Default::default(),
+                "unsupported token argument framing"
+            );
+        }
         if !self.native.set_tool_policy(policy) && policy != ToolCallPolicy::default() {
             anyhow::bail!("this unified parser does not support a tool-call policy");
         }
@@ -603,6 +679,7 @@ impl<N: NativeUnified + Send + 'static> UnifiedParser for GuidedRouted<N> {
     }
 
     fn parse_into(&mut self, delta: &str, output: &mut UnifiedParserOutput) -> Result<()> {
+        anyhow::ensure!(self.decoder.is_none(), "this parser expects token IDs");
         if self.finished {
             anyhow::bail!("cannot push to a finished unified parser");
         }
@@ -636,6 +713,10 @@ impl<N: NativeUnified + Send + 'static> UnifiedParser for GuidedRouted<N> {
         if self.finished {
             anyhow::bail!("cannot push to a finished unified parser");
         }
+        if let Some(decoder) = &mut self.decoder {
+            let decoded = decoder.project(token_ids, None)?;
+            return self.push_projected(decoded, output);
+        }
         if !self.native.input_capabilities().token_ids {
             anyhow::bail!("this unified parser does not support token-id ingestion");
         }
@@ -643,18 +724,23 @@ impl<N: NativeUnified + Send + 'static> UnifiedParser for GuidedRouted<N> {
         if self.guided.is_none() {
             return self.native.push_token_ids_native(token_ids, output);
         }
-        self.guided_token_input = true;
         let decoded = self.native.decode_token_ids_for_guided(token_ids)?;
-        let guided_input = self.prefix_guided_input(&decoded, true).unwrap_or(decoded);
-        let mut mine = UnifiedParserOutput::default();
-        let result = self
-            .guided
+        self.push_projected(decoded, output)
+    }
+
+    fn parse_token_prefix_into(
+        &mut self,
+        id: u32,
+        bytes: usize,
+        output: &mut UnifiedParserOutput,
+    ) -> Result<()> {
+        anyhow::ensure!(!self.finished, "cannot push to a finished unified parser");
+        let decoder = self
+            .decoder
             .as_mut()
-            .expect("guided mode was checked above")
-            .push_into(&guided_input, &mut mine);
-        self.native.restore_guided_token_literals(&mut mine);
-        output.append(&mut mine);
-        result
+            .ok_or_else(|| anyhow::anyhow!("partial token input requires a decoder"))?;
+        let decoded = decoder.project(&[id], Some(bytes))?;
+        self.push_projected(decoded, output)
     }
 
     fn finish(&mut self) -> Result<UnifiedParserOutput> {
@@ -664,37 +750,15 @@ impl<N: NativeUnified + Send + 'static> UnifiedParser for GuidedRouted<N> {
         self.started = true;
         self.finished = true;
         let mut out = UnifiedParserOutput::default();
-        if self.native_fallback_active {
-            let mut native_output = UnifiedParserOutput::default();
-            self.native.finish_native(&mut native_output)?;
-            self.append_native_fallback(native_output, &mut out);
-            return Ok(out);
-        }
-        match self.guided.as_mut() {
-            None => self.native.finish_native(&mut out)?,
-            Some(guided) => {
-                let result = guided.finish();
-                self.native.finish_guided_input()?;
-                for event in result? {
-                    match event {
-                        UnifiedParserEvent::Text(t) => out.push_text(t),
-                        UnifiedParserEvent::Reasoning(t) => out.push_reasoning(t),
-                        UnifiedParserEvent::ToolCall(c) => out.push_call(c),
-                        boundary => out.events.push(boundary),
-                    }
-                }
-                if self.guided_token_input {
-                    self.native.restore_guided_token_literals(&mut out);
-                }
+        let result = self.finish_into(&mut out);
+        self.restore_tokens(&mut out);
+        match result {
+            Ok(()) => Ok(out),
+            Err(error) if self.decoder.is_some() && !out.is_empty() => {
+                Err(error.context(TokenFinishOutput(out)))
             }
+            Err(error) => Err(error),
         }
-        self.handoff_native(&mut out)?;
-        if self.native_fallback_active {
-            let mut native_output = UnifiedParserOutput::default();
-            self.native.finish_native(&mut native_output)?;
-            self.append_native_fallback(native_output, &mut out);
-        }
-        Ok(out)
     }
 
     fn finish_at_eos(&mut self) -> Result<UnifiedParserOutput> {
@@ -767,6 +831,10 @@ impl<N: NativeUnified + Send + 'static> UnifiedParser for GuidedRouted<N> {
         self.guided_token_input = false;
         self.started = false;
         self.finished = false;
+        if let Some(decoder) = &mut self.decoder {
+            recovered = decoder.restore_text(&recovered);
+            recovered.push_str(&decoder.reset());
+        }
         recovered
     }
 

@@ -1494,6 +1494,10 @@ pub(crate) struct ReasoningSpec {
 /// owned field is the ordinary way to do that — no `RefCell` needed, since
 /// parsing and the later lookup never run at the same time.
 pub(crate) trait InvokeEmitter {
+    fn requires_wrapper(&self) -> bool {
+        false
+    }
+
     /// Forget active argument progress while retaining identities already published.
     fn abandon_invoke(&mut self) {}
 
@@ -2274,12 +2278,16 @@ impl<E: InvokeEmitter> WrappedBlockScanner<E> {
     }
 
     /// Request-scoped malformed-call and argument-framing policy. Survives `reset`.
-    pub(crate) fn set_tool_policy(&mut self, policy: ToolCallPolicy) {
+    pub(crate) fn set_tool_policy(&mut self, policy: ToolCallPolicy) -> bool {
+        if !self.has_envelope() && !self.emitter.requires_wrapper() {
+            return false;
+        }
         self.policy = policy;
         self.emitter.configure(policy);
         if let Some(boundary) = self.invoke_boundary.as_mut() {
             boundary.configure(policy);
         }
+        true
     }
 
     /// Consume one template separator before native tool openers, retaining it
@@ -2646,6 +2654,9 @@ impl<E: InvokeEmitter> WrappedBlockScanner<E> {
 
     /// Find the next real invoke opener, applying the family hook when present.
     fn find_invoke_start(&self, text: &str) -> Option<usize> {
+        if !self.in_block && self.emitter.requires_wrapper() {
+            return None;
+        }
         if self.block_is_invoke() && self.in_block {
             return Some(0);
         }
@@ -2711,7 +2722,12 @@ impl<E: InvokeEmitter> WrappedBlockScanner<E> {
             Some(boundary) => {
                 let append = &self.buffer[self.invoke_boundary_len..];
                 self.invoke_boundary_len = self.buffer.len();
-                boundary.end_append(&self.buffer, append, flush, self.next_index)
+                boundary.end_append(
+                    &self.buffer,
+                    append,
+                    flush && !self.emitter.requires_wrapper(),
+                    self.next_index,
+                )
             }
             None => self
                 .buffer
@@ -3828,6 +3844,16 @@ impl<E: InvokeEmitter> WrappedBlockScanner<E> {
                     self.reset_invoke_boundary();
                 }
                 let Some(end) = self.invoke_end_at(flush) else {
+                    if flush
+                        && self.emitter.requires_wrapper()
+                        && self.policy.malformed == MalformedToolCallPolicy::Reject
+                    {
+                        self.dropped_incomplete_call = true;
+                        return Err(MalformedToolCall {
+                            reason: "incomplete wrapped call",
+                        }
+                        .into());
+                    }
                     if !flush
                         && let Some(delta) = self
                             .emitter
