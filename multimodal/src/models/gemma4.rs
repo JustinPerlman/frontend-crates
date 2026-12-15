@@ -14,6 +14,7 @@
 
 use std::borrow::Cow;
 
+use crate::engine_fields::EngineField;
 use crate::image::decode::{DecodeLimits, decode_rgb_exif_transposed};
 use crate::image::resize::try_resize_rgb;
 use crate::image::try_filled;
@@ -177,6 +178,15 @@ impl Gemma4Processor {
 }
 
 impl MmFamilyProcessor for Gemma4Processor {
+    fn engine_fields(&self, mut item: ProcessedItem) -> Result<Vec<EngineField>> {
+        use crate::engine_fields::{batched, take_aux, unbatch};
+        let positions = unbatch(take_aux(&mut item, "image_position_ids")?);
+        Ok(vec![
+            batched("pixel_position_ids", false, positions),
+            batched("pixel_values", false, unbatch(item.feature)),
+        ])
+    }
+
     /// `transformers.image_utils.load_image`: the EXIF orientation applied,
     /// then `convert("RGB")`.
     fn decode_image(&self, data: &[u8], limits: &DecodeLimits) -> Result<DecodedMedia> {
